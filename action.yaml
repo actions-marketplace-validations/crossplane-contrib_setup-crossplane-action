@@ -9,7 +9,7 @@ inputs:
   version:
     description: |
       Version of the Crossplane CLI to install.
-    default: v1.18.1
+    default: v2.1.3
 
   channel:
     description: |
@@ -27,12 +27,12 @@ runs:
   steps:
     - name: Setup cache
       id: cache
-      uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
       with:
         path: ${{ github.workspace }}/bin/crossplane
         key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
 
-    - run: "curl -sL https://raw.githubusercontent.com/crossplane/crossplane/master/install.sh | sh"
+    - run: "curl -sL https://raw.githubusercontent.com/crossplane/crossplane/main/install.sh | sh"
       id: install
       shell: bash
       env:
