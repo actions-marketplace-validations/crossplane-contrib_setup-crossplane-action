@@ -1,60 +1,314 @@
 name: Setup Crossplane
-description: Setup Crossplane cli and add it to the PATH, it will run the install bash script and cache the binary for the next run.
+description: Install a SHA-256 verified Crossplane CLI and add it to the PATH, optionally caching the binary.
 
 inputs:
+  version:
+    description: |
+      Version of the Crossplane CLI to install, e.g. `v2.5.0`. Must be an exact
+      version; `current` and `latest` are not accepted.
+    # renovate: datasource=github-releases depName=crossplane/cli
+    default: v2.5.0
+
+  channel:
+    description: |
+      Release channel of the Crossplane CLI to install (e.g. `stable`, `master`).
+    default: stable
+
+  checksum:
+    description: |
+      Optional SHA-256 of the Crossplane CLI binary (not the compressed bundle)
+      for this runner's platform. When set, the binary must match it. When
+      empty, the binary is verified against the `.sha256` file published with
+      it upstream.
+    default: ""
+
+  compressed:
+    description: |
+      Whether to download the compressed `.tar.gz` bundle instead of the raw
+      binary (`true` or `false`). The bundle is about a third of the size. Its
+      own `.sha256` is checked before it is unpacked. Releases before v1.18.0
+      have no bundles, so the raw binary is downloaded for them.
+    default: "true"
+
+  cache:
+    description: Whether to cache the binary with actions/cache (`true` or `false`).
+    default: "true"
+
   cache-prefix:
     description: Prefix for the cache key.
     default: crossplane
 
-  version:
-    description: |
-      Version of the Crossplane CLI to install.
-    default: v2.1.3
-
-  channel:
-    description: |
-      Channel of the Crossplane CLI to install.
-    default: stable
-
 outputs:
   cache-hit:
-    description: Whether the cache was hit or not.
+    description: Whether the binary was restored from the cache.
     value: ${{ steps.cache.outputs.cache-hit || 'false' }}
+  downloaded:
+    description: Whether the binary was downloaded during this run.
+    value: ${{ steps.install.outputs.downloaded }}
+  version:
+    description: Version reported by the installed binary.
+    value: ${{ steps.install.outputs.version }}
+  path:
+    description: Absolute path to the installed `crossplane` binary.
+    value: ${{ steps.resolve.outputs.bin }}
 
 runs:
   using: composite
 
   steps:
-    - name: Setup cache
-      id: cache
-      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-      with:
-        path: ${{ github.workspace }}/bin/crossplane
-        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+    - name: Resolve download
+      id: resolve
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CHANNEL: ${{ inputs.channel }}
+        INPUT_CHECKSUM: ${{ inputs.checksum }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_COMPRESSED: ${{ inputs.compressed }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
 
-    - run: "curl -sL https://raw.githubusercontent.com/crossplane/crossplane/main/install.sh | sh"
+        fail() { echo "::error title=setup-crossplane::$*"; exit 1; }
+
+        # --- version -----------------------------------------------------------
+        version="${INPUT_VERSION}"
+        case "${version}" in
+          current|latest|"")
+            fail "version must be an exact release such as v2.5.0 (got '${version}'); 'current' and 'latest' are not reproducible" ;;
+        esac
+        [[ "${version}" == v* ]] || version="v${version}"
+        if ! [[ "${version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.]+)?$ ]]; then
+          fail "invalid version '${INPUT_VERSION}'; expected something like v2.5.0"
+        fi
+        major="${BASH_REMATCH[1]}"
+        minor="${BASH_REMATCH[2]}"
+
+        # --- channel / checksum / cache -----------------------------------------
+        [[ "${INPUT_CHANNEL}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "invalid channel '${INPUT_CHANNEL}'"
+
+        checksum="$(printf '%s' "${INPUT_CHECKSUM}" | tr '[:upper:]' '[:lower:]')"
+        if [[ -n "${checksum}" && ! "${checksum}" =~ ^[0-9a-f]{64}$ ]]; then
+          fail "checksum must be a 64-character hex SHA-256 digest"
+        fi
+
+        case "${INPUT_CACHE}" in
+          true|false) ;;
+          *) fail "cache must be 'true' or 'false' (got '${INPUT_CACHE}')" ;;
+        esac
+
+        case "${INPUT_COMPRESSED}" in
+          true|false) ;;
+          *) fail "compressed must be 'true' or 'false' (got '${INPUT_COMPRESSED}')" ;;
+        esac
+
+        # --- platform -----------------------------------------------------------
+        case "${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}" in
+          Linux/X64)     platform=linux_amd64 ;;
+          Linux/ARM64)   platform=linux_arm64 ;;
+          Linux/ARM)     platform=linux_arm ;;
+          macOS/X64)     platform=darwin_amd64 ;;
+          macOS/ARM64)   platform=darwin_arm64 ;;
+          Windows/X64)   platform=windows_amd64 ;;
+          *) fail "unsupported runner platform ${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}" ;;
+        esac
+        exe=""
+        [[ "${RUNNER_OS_NAME}" == Windows ]] && exe=".exe"
+
+        # --- upstream location --------------------------------------------------
+        # v2.3.0 was the first release from crossplane/cli, published to
+        # cli.crossplane.io as "crossplane". Older releases live on
+        # releases.crossplane.io and are named "crank".
+        if (( major < 2 || (major == 2 && minor < 3) )); then
+          host=releases.crossplane.io
+          upstream_name=crank
+        else
+          host=cli.crossplane.io
+          upstream_name=crossplane
+        fi
+        url="https://${host}/${INPUT_CHANNEL}/${version}/bin/${platform}/${upstream_name}${exe}"
+
+        # From v1.18.0 each release also has a bundle/ directory holding a
+        # .tar.gz of the binary and its .sha256, with a .sha256 of the archive
+        # next to it. Older releases have neither, so they use the raw binary.
+        # Releases before v1.18.0 publish no .sha256 either, so they can only be
+        # verified against a pinned checksum.
+        pre_v1_18=false
+        (( major < 1 || (major == 1 && minor < 18) )) && pre_v1_18=true
+        if [[ "${pre_v1_18}" == true && -z "${checksum}" ]]; then
+          fail "${version} predates v1.18.0 and has no published .sha256; set the 'checksum' input to the binary's SHA-256"
+        fi
+
+        bundle_url=""
+        if [[ "${INPUT_COMPRESSED}" == true ]]; then
+          if [[ "${pre_v1_18}" == true ]]; then
+            echo "::notice title=setup-crossplane::${version} has no compressed bundle; downloading the raw binary"
+          elif [[ "${upstream_name}" == crank ]]; then
+            bundle_url="https://${host}/${INPUT_CHANNEL}/${version}/bundle/${platform}/crank.tar.gz"
+          else
+            bundle_url="https://${host}/${INPUT_CHANNEL}/${version}/bundle/${platform}/crossplane-cli.tar.gz"
+          fi
+        fi
+
+        # --- install location ---------------------------------------------------
+        temp="${RUNNER_TEMP}"
+        if command -v cygpath >/dev/null 2>&1; then
+          temp="$(cygpath -m "${temp}")"
+        fi
+        dir="${temp}/setup-crossplane/${INPUT_CHANNEL}/${version}/${platform}"
+
+        {
+          echo "version=${version}"
+          echo "checksum=${checksum}"
+          echo "url=${url}"
+          echo "bundle-url=${bundle_url}"
+          echo "member=${upstream_name}${exe}"
+          echo "temp=${temp}"
+          echo "dir=${dir}"
+          echo "bin=${dir}/crossplane${exe}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Restore cache
+      id: cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.dir }}
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.channel }}-${{ steps.resolve.outputs.version }}-v2
+
+    - name: Download, verify and install
       id: install
       shell: bash
       env:
-        XP_VERSION: ${{ inputs.version }}
-        XP_CHANNEL: ${{ inputs.channel }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        VERSION: ${{ steps.resolve.outputs.version }}
+        CHECKSUM: ${{ steps.resolve.outputs.checksum }}
+        URL: ${{ steps.resolve.outputs.url }}
+        BUNDLE_URL: ${{ steps.resolve.outputs.bundle-url }}
+        MEMBER: ${{ steps.resolve.outputs.member }}
+        TEMP_DIR: ${{ steps.resolve.outputs.temp }}
+        DIR: ${{ steps.resolve.outputs.dir }}
+        BIN: ${{ steps.resolve.outputs.bin }}
+      # The PATH entry is built only from validated inputs and RUNNER_TEMP.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
 
-    - name: move binary
-      id: move
-      if: steps.install.outcome == 'success'
-      shell: sh
-      run: |
-        mkdir -p ${{ github.workspace }}/bin
-        mv ./crossplane ${{ github.workspace }}/bin/crossplane
+        # Never leave an unverified binary where actions/cache would save it.
+        fail() {
+          echo "::error title=setup-crossplane::$*"
+          rm -rf "${DIR}"
+          exit 1
+        }
 
-    - name: Add binary to path
-      shell: sh
-      run: |
-        # Check if `crossplane` is already in the PATH
-        if command -v crossplane >/dev/null; then
-          echo "crossplane is already in the PATH, not re-adding it"
-          exit 0
+        fetch() {
+          curl --fail --silent --show-error --location \
+            --proto '=https' --tlsv1.2 \
+            --retry 3 \
+            "$@"
+        }
+
+        sha256_of() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
+
+        # First line of a .sha256 file, lowercased. Upstream files hold just the
+        # digest, but tolerate the "<digest>  <name>" form as well.
+        digest_in() { awk 'NR==1 {print tolower($1)}'; }
+
+        # Pick the file to verify: a cached binary, or a fresh download that is
+        # staged outside the install dir until it has been verified.
+        downloaded=false
+        bundled=""
+        if [[ "${CACHE_HIT}" == "true" ]]; then
+          echo "Using cached binary ${BIN}"
+          candidate="${BIN}"
+          source="cached ${BIN}"
+          [[ -f "${candidate}" ]] || fail "cache hit but ${BIN} is missing"
+        else
+          staging="$(mktemp -d "${TEMP_DIR}/setup-crossplane-dl.XXXXXX")"
+          trap 'rm -rf "${staging}"' EXIT
+          candidate="${staging}/crossplane"
+          source="${URL}"
+          if [[ -n "${BUNDLE_URL}" ]]; then
+            echo "Downloading ${BUNDLE_URL}"
+            fetch --output "${staging}/bundle.tar.gz" "${BUNDLE_URL}" \
+              || fail "failed to download ${BUNDLE_URL}; check that ${VERSION} exists on this channel"
+
+            # Check the archive before unpacking it, whether or not the binary's
+            # checksum is pinned.
+            bundle_expected="$(fetch "${BUNDLE_URL}.sha256" | digest_in)" \
+              || fail "failed to download ${BUNDLE_URL}.sha256"
+            [[ "${bundle_expected}" =~ ^[0-9a-f]{64}$ ]] \
+              || fail "${BUNDLE_URL}.sha256 is not a SHA-256 digest: '${bundle_expected}'"
+            bundle_actual="$(sha256_of "${staging}/bundle.tar.gz")"
+            [[ "${bundle_actual}" == "${bundle_expected}" ]] \
+              || fail "checksum mismatch for ${BUNDLE_URL}: expected ${bundle_expected}, got ${bundle_actual}"
+            echo "Bundle SHA-256 OK: ${bundle_actual}"
+
+            # Extract only the binary and its .sha256, into their own directory
+            # because the member can share the candidate's name. Relative paths
+            # keep GNU tar on Windows from reading a "C:" prefix as a remote host.
+            mkdir "${staging}/unpacked"
+            (cd "${staging}/unpacked" && tar -xzf ../bundle.tar.gz "${MEMBER}" "${MEMBER}.sha256") \
+              || fail "failed to unpack ${MEMBER} from ${BUNDLE_URL}"
+            mv -f "${staging}/unpacked/${MEMBER}" "${candidate}"
+            source="${MEMBER} from ${BUNDLE_URL}"
+            bundled="$(digest_in < "${staging}/unpacked/${MEMBER}.sha256")"
+            [[ "${bundled}" =~ ^[0-9a-f]{64}$ ]] \
+              || fail "${MEMBER}.sha256 in ${BUNDLE_URL} is not a SHA-256 digest: '${bundled}'"
+          else
+            echo "Downloading ${URL}"
+            fetch --output "${candidate}" "${URL}" \
+              || fail "failed to download ${URL}; check that ${VERSION} exists on this channel"
+          fi
+          downloaded=true
         fi
 
-        echo "Adding '${{ github.workspace }}/bin' to the PATH so the 'crossplane' binary can be found"
-        echo "${{ github.workspace }}/bin" >> "${GITHUB_PATH}"
+        # Determine the expected digest.
+        if [[ -n "${CHECKSUM}" ]]; then
+          expected="${CHECKSUM}"
+          echo "Verifying against the pinned checksum input"
+        elif [[ -n "${bundled}" ]]; then
+          expected="${bundled}"
+          echo "::notice title=setup-crossplane::Verified against upstream ${BUNDLE_URL}.sha256 and the binary's .sha256 inside it. Set the 'checksum' input to pin a known-good digest."
+        else
+          expected="$(fetch "${URL}.sha256" | digest_in)" \
+            || fail "failed to download ${URL}.sha256"
+          echo "::notice title=setup-crossplane::Verified against upstream ${URL}.sha256. Set the 'checksum' input to pin a known-good digest."
+        fi
+        [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || fail "expected checksum is not a SHA-256 digest: '${expected}'"
+
+        actual="$(sha256_of "${candidate}")"
+        if [[ "${actual}" != "${expected}" ]]; then
+          rm -f "${candidate}"
+          fail "checksum mismatch for ${source}: expected ${expected}, got ${actual}"
+        fi
+        echo "SHA-256 OK: ${actual}"
+
+        if [[ "${downloaded}" == "true" ]]; then
+          mkdir -p "${DIR}"
+          mv -f "${candidate}" "${BIN}"
+        fi
+        chmod +x "${BIN}"
+
+        # Make sure the binary runs and is the version that was asked for.
+        reported="$("${BIN}" version --client | sed -n 's/^Client Version: *//p' | head -n1)" \
+          || fail "failed to run ${BIN} version --client"
+        if [[ "${reported}" != "${VERSION}" ]]; then
+          fail "installed binary reports version '${reported}', expected '${VERSION}'"
+        fi
+        echo "Installed Crossplane CLI ${reported} at ${BIN}"
+
+        # Entries in GITHUB_PATH are prepended, so this binary takes precedence
+        # over any crossplane already on the PATH.
+        echo "${DIR}" >> "${GITHUB_PATH}"
+
+        {
+          echo "downloaded=${downloaded}"
+          echo "version=${reported}"
+        } >> "${GITHUB_OUTPUT}"
